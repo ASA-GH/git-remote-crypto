@@ -143,6 +143,31 @@ describe("SSH Native Transport Layer Tests", () => {
   });
 
   /**
+   * Verifies standard ssh:// URLs resolve the expected host, username, and repository command.
+   */
+  test("Should parse standard ssh:// URLs with slash-separated repository paths", async () => {
+    mockProfile.url = "ssh://git@github.com/ASA-GH/secure-obsidian-vault.git";
+
+    const httpClient = createSshHttpClient(mockProfile);
+    await httpClient.request({
+      url: "https://localhost/info/refs?service=git-upload-pack",
+      method: "GET",
+    });
+
+    const mockClientInstance = vi.mocked(Client).mock.results[0]?.value;
+    expect(mockClientInstance.connect).toHaveBeenCalledWith(
+      expect.objectContaining({
+        host: "github.com",
+        username: "git",
+      })
+    );
+    expect(mockClientInstance.exec).toHaveBeenCalledWith(
+      "git-upload-pack 'ASA-GH/secure-obsidian-vault.git'",
+      expect.any(Function)
+    );
+  });
+
+  /**
    * Verifies that a completely invalid Git SSH URL causes an immediate
    * and descriptive runtime error.
    */

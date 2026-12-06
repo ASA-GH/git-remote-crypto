@@ -3,10 +3,33 @@ import { SshRepoProfile } from "../types.js";
 
 /**
  * Parses classic Git SSH URLs into connection components.
- * Supports: git@github.com:username/repo.git or ssh://git@://github.com
+ * Supports: git@github.com:username/repo.git and ssh://git@github.com/username/repo.git
  */
 function parseGitSshUrl(url: string) {
-  let cleanUrl = url.replace(/^ssh:\/\//, "");
+  if (url.startsWith("ssh://")) {
+    let parsed: URL | null = null;
+    try {
+      parsed = new URL(url);
+    } catch {}
+
+    if (parsed) {
+      if (
+        parsed.protocol !== "ssh:" ||
+        !parsed.hostname ||
+        parsed.pathname === "/" ||
+        parsed.port
+      ) {
+        throw new Error(`Invalid Git SSH URL format: ${url}`);
+      }
+      return {
+        username: parsed.username || "git",
+        host: parsed.hostname,
+        repoPath: parsed.pathname.replace(/^\/+/, ""),
+      };
+    }
+  }
+
+  const cleanUrl = url.replace(/^ssh:\/\//, "");
   const match = cleanUrl.match(/^([^@]+@)?([^:]+):(.+)$/);
   if (!match) {
     throw new Error(`Invalid Git SSH URL format: ${url}`);
