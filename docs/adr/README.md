@@ -30,5 +30,5 @@ Changes to an accepted decision are recorded through a new ADR referencing the s
 
 ## Relationship to other documentation
 
-`docs/architecture.md` and `docs/user_scenarios.md` describe the previous implementation. Until these ADRs have been reviewed, those documents must not be used to confirm the target architecture. Once the ADRs are accepted, the older documents must be aligned with the decisions or archived.
+`docs/architecture.md` and `docs/user_scenarios.md` describe the currently verified Node.js HTTPS workflow. The ADRs describe the broader target architecture and remain `Proposed` until their decisions are validated. As implementation and verification progress, these documents and their Russian working copies are updated together.
 

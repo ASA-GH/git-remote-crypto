@@ -24,6 +24,10 @@ export interface ShadowRepositoryOptions {
   fs: FsClient;
   /** Primary and shadow paths owned by the profile. */
   paths: RepositoryPaths;
+  /** Remote name whose fetch refspec is configured, defaulting to origin. */
+  remote?: string;
+  /** Optional remote URL persisted for Git interoperability. */
+  url?: string;
 }
 
 /**
@@ -46,6 +50,8 @@ function isMissingRef(error: unknown): boolean {
 export async function createShadowRepository({
   fs,
   paths,
+  remote = "origin",
+  url,
 }: ShadowRepositoryOptions): Promise<ShadowRepository> {
   await git.init({
     fs,
@@ -54,6 +60,16 @@ export async function createShadowRepository({
     bare: true,
     defaultBranch: "main",
   });
+  await git.setConfig({
+    fs,
+    dir: paths.dir,
+    gitdir: paths.shadowGitdir,
+    path: `remote.${remote}.fetch`,
+    value: `+refs/heads/*:refs/remotes/${remote}/*`,
+  });
+  if (url !== undefined) {
+    await git.setConfig({ fs, dir: paths.dir, gitdir: paths.shadowGitdir, path: `remote.${remote}.url`, value: url });
+  }
   const store = createGitObjectStore({
     fs,
     dir: paths.dir,

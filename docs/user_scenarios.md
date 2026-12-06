@@ -1,270 +1,133 @@
 # User Scenarios
 
-## Prerequisites — Key Initialization
+## Prerequisites — key initialization
 
-Before any Git operation, the user must obtain a master key and import it.
+Every client that needs to read or write encrypted history uses the same 32-byte master key for that repository.
 
-```typescript
+```ts
 import { importMasterKey } from "git-remote-crypto";
 
-const rawKeyBytes = new Uint8Array(32); // 32 secret bytes (e.g., from KDF, keychain, or secure storage)
-crypto.getRandomValues(rawKeyBytes);
+const rawKeyBytes = crypto.getRandomValues(new Uint8Array(32));
 const masterKey = await importMasterKey(rawKeyBytes);
 ```
 
-The `importMasterKey` function wraps raw bytes in a non-extractable `CryptoKey` usable for HKDF derivation. The key must be 32 bytes for AES-256.
+The key is non-extractable after import. HTTPS credentials or an SSH private key authorize Git access but do not encrypt documents.
 
----
+Back up the raw key. If it is lost, encrypted documents cannot be recovered.
 
-## Scenario: Initialize Encrypted Repository (Node.js / HTTPS)
+## Scenario: Initialize a repository (Node.js / HTTPS)
 
-**Goal:** Create a new local Git repository with transparent encryption for pushes.
+**Goal:** Create a local plaintext repository that can push encrypted history.
 
-1. Import `createCryptoGitContext` from `git-remote-crypto`.
-2. Create context (zero-config): `const manager = createCryptoGitContext()`.
-3. Add profile: `{ name, url, dir, ref, key: masterKey }`.
-4. Call `manager.init(name)` — creates `.git`, writes `core.encrypted = true`.
-5. Subsequent `add`/`commit`/`push` operations automatically encrypt objects on write and decrypt on read.
+1. Create `const manager = createCryptoGitContext()`.
+2. Register a profile with `name`, `dir`, `url`, `ref`, `masterKey`, `runtime: "node"`, and an HTTPS transport.
+3. Call `manager.init(name)`.
+4. The library initializes `.git` and writes `core.encrypted = true`, the remote URL, and branch metadata.
 
-**Expected outcome:** Pushed objects are encrypted; remote server stores ciphertext. Clone from another instance with the same key produces decrypted local files.
+No manual `.git/config` setup is required. The local working tree and primary object database remain plaintext.
 
-**Files involved:** `src/index.ts` (`createCryptoGitContext`, `CryptoGitManager`), `src/gitFsAdapter.ts` (`createGitCryptoFs`), `src/plugin.ts` (`createCryptoTransformer`).
+## Scenario: Add, commit, and push
 
----
+**Goal:** Send a commit to a standard Git remote without exposing protected fields.
 
-## Scenario: Clone Encrypted Repository (Node.js / HTTPS)
+1. Write files into the profile's `dir`.
+2. Stage them with `manager.add(name, filepath)` or `manager.add(name, ".")`.
+3. Create a plaintext commit with `manager.commit(name, message, author)`.
+4. Call `manager.push(name)`.
 
-**Goal:** Clone an existing encrypted repository.
+The push pipeline:
 
-1. Add profile with same `masterKey` as the original.
-2. Call `manager.clone(name, { url, dir, ref? })`.
-3. isomorphic-git fetches encrypted objects via HTTPS.
-4. `createGitCryptoFs.writeFile` intercepts each object, runs `decryptObject`, re-compresses, writes to disk.
-5. Local working tree contains decrypted content.
+1. Resolves the current plaintext branch root.
+2. Recursively transforms blobs, tree entry names, and commit messages.
+3. Replaces child OIDs with encrypted-graph OIDs and writes a self-consistent shadow graph.
+4. Updates the shadow ref only after complete conversion.
+5. Pushes that shadow ref through Node HTTPS.
 
-**Expected outcome:** Full repository cloned with plaintext files locally, encrypted data on remote.
+The remote sees a valid Git graph with encrypted protected fields. The local commit OID returned by `commit` remains the plaintext OID; the remote encrypted OID is usually different.
 
-**Edge case — wrong key:** Decryption fails silently (errors are caught in `plugin.ts`). The local objects remain encrypted on disk, producing garbled content in the working tree.
+## Scenario: Clone with the same key
 
----
+**Goal:** Restore plaintext files and plaintext history on another device.
 
-## Scenario: Push Changes (HTTPS)
+1. Register the same remote and master key in a new empty directory.
+2. Call `manager.clone(name)`.
+3. Encrypted refs and packfiles are fetched into the shadow repository.
+4. Individual objects are decrypted and written into the primary plaintext object store.
+5. The original plaintext root is restored, written to the local branch, and checked out.
 
-**Goal:** Push local changes to remote.
+Expected result:
 
-1. Stage files: `manager.add(name, ["file1.txt", "file2.txt"])`.
-2. Commit: `const sha = await manager.commit(name, "message", { name, email })`.
-3. Push: `manager.push(name)`.
+- original file and directory names are restored;
+- file bytes and commit messages match the originals;
+- the local plaintext root OID equals the OID in the source client's plaintext repository.
 
-During push, `createGitCryptoFs.readFile` intercepts each object, runs `encryptObject`, re-compresses, and sends to remote.
+A regular Git clone without the library remains a valid repository but contains ciphertext in protected fields.
 
-**Expected outcome:** Remote receives encrypted objects; tree hashes reflect encrypted content.
+## Scenario: Pull a subsequent commit
 
----
+**Goal:** Integrate a new remote commit into an existing plaintext clone.
 
-## Scenario: Pull Changes (HTTPS)
+1. Another client adds a commit and pushes it.
+2. Call `manager.pull(name)` on the first client.
+3. The updated encrypted branch is fetched into shadow and decrypted into primary storage.
+4. If the local branch has no root, the restored root is written and checked out.
+5. If it can fast-forward, the local ref is updated directly and checked out.
+6. Otherwise a local merge is created using identity from the current local commit.
 
-**Goal:** Fetch and integrate remote changes.
+Merge conflicts and filesystem errors are propagated. No plaintext or protocol fallback is used.
 
-1. Call `manager.pull(name)`.
-2. isomorphic-git fetches remote objects via HTTPS.
-3. `createGitCryptoFs.readFile` intercepts each object, runs `decryptObject`, decompresses, writes decrypted content to disk.
-4. Git merge logic operates on decrypted content.
+## Scenario: Mixed legacy plaintext history
 
-**Expected outcome:** Local working tree reflects remote state with plaintext files.
+**Goal:** Add encrypted commits to a repository that already contains plaintext objects.
 
-**Edge case — merge conflict:** Handled by isomorphic-git on decrypted content. The user resolves conflicts in plaintext; the resolution is encrypted on the next commit/push.
+Unmarked legacy objects use identity mapping. If the remote already contains a plaintext parent, a new encrypted child can reference that same parent without re-encrypting it.
 
----
+New protected fields are encrypted even when older objects remain plaintext. This does not remove or rewrite old plaintext history. A separate migration is required if historical plaintext must be eliminated.
 
-## Scenario: Initialize Encrypted Repository (SSH Transport)
+## Scenario: Wrong master key
 
-**Goal:** Use SSH instead of HTTPS for network operations.
+**Condition:** A client clones or pulls encrypted objects with a different key.
 
-1. Import `createCryptoGitContext` from `git-remote-crypto`.
-2. Create context (zero-config): `const manager = createCryptoGitContext()`.
-3. Build SSH profile: `{ name, url: "git@github.com:org/repo.git", dir, ref, key, privateKey, passphrase?, port? }`.
-4. Add profile — SSH transport auto-created from `privateKey`: `manager.addProfile(sshProfile)`.
-5. Use normally.
+AES-GCM authentication fails, and the operation rejects with a crypto error. The library does not return ciphertext as if it were plaintext and does not complete a successful checkout of the protected files.
 
-During `pull`/`push`, the SSH transport is auto-resolved because the profile has `privateKey`. Each HTTP request spawns a new SSH connection that tunnels a Git smart-HTTP command.
+## Scenario: Push before the first commit
 
-**Expected outcome:** Network traffic goes through SSH; raw Git objects are still encrypted by the crypto layer.
+**Condition:** `push` is called on a repository with no local root commit.
 
-**Constraint:** SSH transport only works in Node.js / Electron. Not available in browser environments.
+The operation rejects with `Cannot push profile "<name>" before its first commit`, before any network request is attempted.
 
----
+## Scenario: Missing profile
 
-## Scenario: Browser Environment (IndexedDB)
+**Condition:** A method references an unregistered profile name.
 
-**Goal:** Run in a browser with a virtual filesystem.
+The context lookup rejects with `Profile "<name>" not found`. Register the profile through `addProfile` before calling Git operations.
 
-1. Import `createCryptoGitContext` from `git-remote-crypto`.
-2. Create context (zero-config): `const manager = createCryptoGitContext()`.
-3. Add profile with `url`, `dir`, `key` — LightningFS auto-created: `manager.addProfile({ name, url, dir, key: masterKey })`.
-4. Use normally — `clone`, `add`, `commit`, `pull`, `push` all work through the virtual filesystem.
+## Scenario: Concurrent operations
 
-To customize the IndexedDB name, pass `fs` explicitly:
-```typescript
-import { LightningFS } from "@isomorphic-git/lightning-fs";
-manager.addProfile({ name, url, dir, key: masterKey, fs: new LightningFS("my-custom-name") });
-```
+Operations registered on one profile are serialized through its queue. A rejected operation does not prevent the next queued operation from running.
 
-**Expected outcome:** Encrypted Git operations in the browser; data stored in IndexedDB.
+Independent profiles have independent queues and may proceed concurrently. The queue cannot prevent external writes by the consumer, so callers must coordinate edits while `add`, `commit`, `pull`, or checkout is running.
 
----
+## Scenario: HTTPS authentication
 
-## Scenario: Commit with Encrypted Message
+HTTPS `username` and `token` must be provided together. They are passed through `onAuth`, with the token used as the password.
 
-**Goal:** Push commit with a message that is also encrypted on the remote.
+Credentials are not written into the repository URL, `.git/config`, or logs. Loopback HTTP is supported only for local test fixtures; remote plain HTTP is rejected.
 
-1. Call `manager.commit(name, "feat: add encrypted content", { name, email })`.
-2. The commit object's message field is encrypted by `plugin.ts:encryptObject` when the tree is serialized to disk.
-3. Headers (`tree`, `author`, `committer`, `gpgsig` if any) pass through unchanged.
-4. Only the message text after the double-newline separator is encrypted.
+## Scenario: Unsupported inputs
 
-**Expected outcome:** `git log` on the remote shows ciphertext in the message field. Local `git log` on any instance with the same key shows the plaintext message.
+The current workflow rejects these cases explicitly rather than silently producing an incompatible repository:
 
----
+- `runtime: "browser"` with SSH transport;
+- shallow clone depth;
+- signed commits and annotated tags;
+- gitlinks/submodules;
+- invalid UTF-8 tree entry names;
+- malformed objects or cyclic history;
+- absolute or parent-traversing paths supplied to `add`.
 
-## Scenario: Tree with Encrypted Filenames
+Browser and SSH synchronization are not covered by the verified public workflow described in these scenarios.
 
-**Goal:** Push a tree where filenames are encrypted.
+## Scenario: Key loss
 
-1. Add file `src/config.json` to the index.
-2. Commit — the tree object's entry `100644 src/config.json` has its filename encrypted.
-3. Encrypted filename is Base64URL-encoded and stored in the tree binary.
-4. On pull, the tree entry name is decrypted back to `src/config.json`.
-
-**Expected outcome:** Remote tree objects contain Base64URL-encoded ciphertext in the filename field. The decrypted filename is restored on read.
-
----
-
-## Scenario: Partial — Unencrypted Blobs Pass Through
-
-**Goal:** Ensure unencrypted data is not double-encrypted.
-
-1. `encryptObject` checks for `ENC\x01` marker before encrypting.
-2. If the marker is present, the blob is skipped (already encrypted).
-3. If absent, the blob is encrypted.
-4. `decryptObject` checks for the marker before decrypting.
-5. If absent, the blob is returned unchanged.
-
-**Expected outcome:** Mixed repos (some encrypted, some not) are handled transparently. Encrypted blobs are encrypted; unencrypted ones pass through.
-
----
-
-## Scenario: Error — Decryption Failure
-
-**Condition:** Local objects are encrypted but the master key has changed or is incorrect.
-
-1. `createGitCryptoFs.readFile` decompresses the object.
-2. `transformer.decryptObject` calls `decryptWithMarker`.
-3. `decryptWithMarker` derives the AES key and attempts `crypto.subtle.decrypt`.
-4. AES-GCM authentication fails (ciphertext doesn't match the key).
-5. The error is caught in `plugin.ts:decryptObject` (line 101).
-6. The original encrypted object is returned unchanged.
-
-**Result:** The local object remains encrypted on disk. Working tree content is garbled. There is no error thrown to the caller — the failure is silent.
-
-**Severity:** High. This is a security concern — users cannot distinguish between "decryption failed" and "this data was never encrypted."
-
----
-
-## Scenario: Error — SSH Connection Failure
-
-**Condition:** SSH server is unreachable, key is invalid, or host is unknown.
-
-1. `createSshHttpClient` creates a new `ssh2.Client`.
-2. `conn.on("error")` fires on connection failure.
-3. The promise rejects with the SSH error.
-4. isomorphic-git propagates the error to the caller.
-
-**Result:** The `pull`/`push` call throws. The user sees the SSH connection error.
-
----
-
-## Scenario: Error — Profile Not Found
-
-**Condition:** A method is called with a profile name that does not exist.
-
-1. `getProfileContext(name)` calls `profiles.get(name)`.
-2. Returns `undefined` if not found.
-3. Throws `Error: Profile "..." not found`.
-
-**Result:** Immediate error with clear message.
-
----
-
-## Scenario: Error — No Filesystem
-
-**Condition:** A `RepoProfile`/`SshRepoProfile` is used in an environment where `import("node:fs")` fails.
-
-1. `getProfileContext(name)` resolves baseFs via `resolveFs()`.
-2. For Node profiles, attempts dynamic `import("node:fs")`.
-3. If the import fails or returns nothing, `baseFs` is falsy → throws `Error: No filesystem client found for profile "..."`.
-
-**Result:** Immediate error with clear message. Note: in Node.js environments this error should not occur since `fs` is a built-in module.
-
----
-
-## Scenario: Concurrent Operations
-
-**Condition:** Two `pull` or `push` calls on the same profile.
-
-1. Each `createGitCryptoFs` instance is independent (created per `getProfileContext` call).
-2. Each SSH request creates an independent connection.
-3. isomorphic-git does not serialize operations — concurrent calls may interleave at the filesystem level.
-
-**Result:** Undefined behavior. Users must serialize operations externally. No built-in concurrency guard.
-
----
-
-## Scenario: SSH URL Formats
-
-**Supported URL formats:**
-
-| Format | Parsed as |
-|--------|-----------|
-| `git@github.com:org/repo.git` | username=git, host=github.com, repoPath=org/repo.git |
-| `ssh://git@github.com/org/repo.git` | username=git, host=github.com, repoPath=org/repo.git |
-
-**Unsupported:** URLs without a `:` or `/` separator, IPv6 hosts, custom ports in URL (use `SshRepoProfile.port`).
-
----
-
-## Scenario: Tagged Objects (Untested)
-
-**Condition:** Repository contains tag objects.
-
-1. `plugin.ts` handles `blob`, `tree`, and `commit` types.
-2. Tag objects fall through the type switch and are returned unchanged.
-3. Tag content (`tag`, `tagger`, `object`, `type`, `message`) is neither encrypted nor decrypted.
-
-**Result:** Tag objects are stored and transferred in plaintext. This is a gap in coverage.
-
----
-
-## Scenario: Key Derivation Info Strings
-
-**Detail:** HKDF derivation uses fixed `info` strings:
-
-| Derivation | Info string |
-|------------|-------------|
-| HMAC key | `git-remote-crypto:hmac` |
-| AES key | `git-remote-crypto:aes` |
-
-These are hardcoded in `crypto.ts`. Changing them would break compatibility with existing repositories.
-
----
-
-## Scenario: Marker Protocol
-
-**Detail:** The `ENC\x01` marker enables three states for any Git object content:
-
-| State | Behavior |
-|-------|----------|
-| No marker | Encrypt on write, pass through on read |
-| Has marker | Encrypt on write (skip), decrypt on read |
-
-This allows gradual migration — repositories can have some encrypted and some unencrypted objects simultaneously.
+The master key is required to decrypt documents. Repository access alone is not enough. Losing the key makes encrypted data permanently unrecoverable, so every device must obtain the key through a secure out-of-band channel and retain a backup.

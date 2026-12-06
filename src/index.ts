@@ -1,165 +1,65 @@
-import git from "isomorphic-git";
-import { RepoProfile, BrowserRepoProfile, SshRepoProfile, HttpClient } from "./types.js";
-import { createGitCryptoFs } from "./gitFsAdapter.js";
-export { importMasterKey } from "./crypto.js";
+import type { FsClient } from "isomorphic-git";
+import type { RepoProfile } from "./types.js";
+import { createProfileContextRegistry } from "./manager/context.js";
+import { createGitOperations, type CloneOptions } from "./manager/operations.js";
+
+export { importMasterKey } from "./crypto/keys.js";
 export { createSshHttpClient } from "./transport/ssh.js";
-export type { RepoProfile, BrowserRepoProfile, SshRepoProfile, HttpClient };
-export type { SecureBinaryData } from "./types.js";
+export type {
+  RepoProfile,
+  BrowserRepoProfile,
+  SshRepoProfile,
+  HttpClient,
+  RepositoryRuntime,
+  RepoTransport,
+  HttpsTransport,
+  SshTransport,
+  ResolvedTransport,
+  SecureBinaryData,
+} from "./types.js";
 
-type AnyRepoProfile = RepoProfile | BrowserRepoProfile | SshRepoProfile;
-
-/**
- * Universal repository orchestrator capable of managing zero-knowledge encrypted Git workflows
- * across Node.js, Electron, and modern web browser environments.
- */
-export interface CryptoGitManager<P extends AnyRepoProfile> {
-  /** Register a repository profile for later use. */
-  addProfile(profile: P): void;
-  /** Remove a previously registered repository profile. */
+/** Public manager for validated encrypted Git repository profiles. */
+export interface CryptoGitManager {
+  /** Registers and validates a unique repository profile without creating network activity. */
+  addProfile(profile: RepoProfile): void;
+  /** Removes a profile and its cached adapters without deleting repository files. */
   removeProfile(name: string): void;
-  /** Look up a registered repository profile by name. */
-  getProfile(name: string): P | undefined;
-  /** Initialize an empty repository at the profile's directory. */
+  /** Looks up a registered profile without initializing its adapters. */
+  getProfile(name: string): Readonly<RepoProfile> | undefined;
+  /** Returns the exact shared filesystem held by a profile's cached context. */
+  getProfileFs(name: string): Promise<FsClient>;
+  /** Initializes a plaintext repository and configures its remote. */
   init(name: string): Promise<void>;
-  /** Clone a remote repository into the profile's directory. */
-  clone(name: string, options?: { ref?: string; depth?: number }): Promise<void>;
-  /** Stage one or more files for the next commit. */
+  /** Clones and decrypts a complete remote branch into a plaintext working tree. */
+  clone(name: string, options?: CloneOptions): Promise<void>;
+  /** Stages one or more working-tree-relative paths. */
   add(name: string, filepath: string | string[]): Promise<void>;
-  /** Pull latest changes from the remote. */
+  /** Creates a plaintext commit in the primary repository. */
+  commit(
+    name: string,
+    message: string,
+    author?: { name: string; email: string },
+  ): Promise<string>;
+  /** Fetches, decrypts, and integrates the configured remote branch. */
   pull(name: string): Promise<void>;
-  /** Push local commits to the remote. */
+  /** Transforms and pushes the current plaintext branch as encrypted history. */
   push(name: string, remote?: string): Promise<void>;
-  /** Create a new commit from the staged files. */
-  commit(name: string, message: string, author?: { name: string; email: string }): Promise<string>;
-}
-
-interface ProfileContext {
-  profile: AnyRepoProfile;
-  cryptoFs: ReturnType<typeof createGitCryptoFs>;
-  httpClient: HttpClient;
-}
-
-async function resolveHttpClient(profile: AnyRepoProfile): Promise<HttpClient> {
-  if ("privateKey" in profile) {
-    // SshRepoProfile — auto-create SSH transport
-    const { createSshHttpClient } = await import("./transport/ssh.js");
-    return createSshHttpClient(profile as SshRepoProfile);
-  }
-
-  if ("fs" in profile && profile.fs !== undefined) {
-    // BrowserRepoProfile — browser HTTP
-    const mod = await import("isomorphic-git/http/web");
-    return mod.default as HttpClient;
-  }
-
-  // RepoProfile — Node.js HTTP
-  const mod = await import("isomorphic-git/http/node");
-  return mod.default as HttpClient;
-}
-
-async function resolveFs(profile: AnyRepoProfile): Promise<any> {
-  // BrowserRepoProfile — use provided or create LightningFS
-  if ("fs" in profile) {
-    const browserFs = (profile as BrowserRepoProfile).fs;
-    if (browserFs !== undefined) {
-      return browserFs;
-    }
-    const { default: LightningFS } = await import("@isomorphic-git/lightning-fs");
-    return new (LightningFS as any)("git-remote-crypto");
-  }
-
-  // RepoProfile / SshRepoProfile — auto-import Node fs
-  const { default: nodeFs } = await import("node:fs");
-  return nodeFs.promises;
 }
 
 /**
- * Instantiates a universal cryptographic Git client context.
- * Zero-config: auto-resolves httpClient + fs per-profile.
+ * Creates a crypto Git manager backed by validated profile contexts and shadow graphs.
  *
- * @returns An initialized manager supporting profile-based per-repo configuration.
+ * @returns A manager for local and encrypted-remote Git operations.
  */
-export function createCryptoGitContext<P extends AnyRepoProfile>(): CryptoGitManager<P> {
-  const profiles = new Map<string, P>();
-
-  const getProfileContext = async (name: string): Promise<ProfileContext> => {
-    const profile = profiles.get(name);
-    if (!profile) throw new Error(`Profile "${name}" not found`);
-
-    const baseFs = await resolveFs(profile);
-    if (!baseFs) throw new Error(`No filesystem client found for profile "${name}"`);
-
-    const cryptoFs = createGitCryptoFs(baseFs, profile.key);
-    const httpClient = await resolveHttpClient(profile);
-
-    return { profile, cryptoFs, httpClient };
-  };
+export function createCryptoGitContext(): CryptoGitManager {
+  const registry = createProfileContextRegistry();
+  const operations = createGitOperations(registry);
 
   return {
-    addProfile(profile) {
-      profiles.set(profile.name, profile);
-    },
-    removeProfile(name) {
-      profiles.delete(name);
-    },
-    getProfile(name) {
-      return profiles.get(name);
-    },
-    async init(name) {
-      const { profile, cryptoFs } = await getProfileContext(name);
-      await git.init({ fs: cryptoFs, dir: profile.dir });
-      await git.setConfig({ fs: cryptoFs, dir: profile.dir, path: "core.encrypted", value: "true" });
-    },
-    async clone(name, options) {
-      const { profile, cryptoFs, httpClient } = await getProfileContext(name);
-      await git.clone({
-        fs: cryptoFs,
-        http: httpClient,
-        dir: profile.dir,
-        url: profile.url,
-        ref: options?.ref ?? profile.ref,
-        depth: options?.depth,
-      });
-    },
-    async add(name, filepath) {
-      const { profile, cryptoFs } = await getProfileContext(name);
-
-      if (Array.isArray(filepath)) {
-        for (const file of filepath) {
-          await git.add({ fs: cryptoFs, dir: profile.dir, filepath: file });
-        }
-      } else {
-        await git.add({ fs: cryptoFs, dir: profile.dir, filepath });
-      }
-    },
-    async pull(name) {
-      const { profile, cryptoFs, httpClient } = await getProfileContext(name);
-      await git.pull({
-        fs: cryptoFs,
-        http: httpClient,
-        dir: profile.dir,
-        ref: profile.ref ?? "main",
-        singleBranch: true,
-      });
-    },
-    async push(name, remote) {
-      const { profile, cryptoFs, httpClient } = await getProfileContext(name);
-      await git.push({
-        fs: cryptoFs,
-        http: httpClient,
-        dir: profile.dir,
-        remote: remote ?? profile.remote ?? "origin",
-        ref: profile.ref ?? "main",
-      });
-    },
-    async commit(name, message, author) {
-      const { profile, cryptoFs } = await getProfileContext(name);
-      return git.commit({
-        fs: cryptoFs,
-        dir: profile.dir,
-        message,
-        author,
-      });
-    },
+    addProfile: registry.addProfile,
+    removeProfile: registry.removeProfile,
+    getProfile: registry.getProfile,
+    getProfileFs: registry.getProfileFs,
+    ...operations,
   };
 }

@@ -3,32 +3,11 @@ import { resolveFs } from "../fs/resolve.js";
 import { resolveRepositoryPaths, type RepositoryPaths } from "../repository/paths.js";
 import { resolveTransport, validateTransportSelection } from "../transport/resolve.js";
 import type {
-  RepositoryRuntime,
-  RepoTransport,
   ResolvedTransport,
+  RepoProfile,
 } from "../types.js";
 
-/** Shared repository configuration used for Node.js, Electron, and browser profiles. */
-export interface RepoProfile {
-  /** Unique profile name within a context registry. */
-  name: string;
-  /** Working-tree directory interpreted using the selected runtime's path semantics. */
-  dir: string;
-  /** Remote repository URL matching the selected transport. */
-  url: string;
-  /** Optional branch name, defaulting to main. */
-  ref?: string;
-  /** Optional remote name, defaulting to origin. */
-  remote?: string;
-  /** Single non-extractable key used for repository encryption and decryption. */
-  masterKey: CryptoKey;
-  /** Runtime used to select filesystem and transport implementations. */
-  runtime: RepositoryRuntime;
-  /** Explicit protocol and credentials used for all network operations. */
-  transport: RepoTransport;
-  /** Optional client-owned shared filesystem overriding the runtime default. */
-  fs?: FsClient;
-}
+export type { RepoProfile } from "../types.js";
 
 /** Cached infrastructure and operation serialization owned by one repository profile. */
 export interface ProfileContext {
@@ -187,11 +166,22 @@ export function createProfileContextRegistry() {
     return pending;
   }
 
+  /** Returns a registered profile without initializing its adapters. */
+  function getProfile(name: string): Readonly<RepoProfile> | undefined {
+    return profiles.get(name);
+  }
+
+  /** Removes a profile and its cached adapters without affecting repository files. */
+  function removeProfile(name: string): void {
+    profiles.delete(name);
+    contexts.delete(name);
+  }
+
   /** Returns the exact shared filesystem held by the profile's cached context. */
   async function getProfileFs(name: string): Promise<FsClient> {
     const context = await getProfileContext(name);
     return context.fs;
   }
 
-  return { addProfile, getProfileContext, getProfileFs };
+  return { addProfile, getProfileContext, getProfileFs, getProfile, removeProfile };
 }
