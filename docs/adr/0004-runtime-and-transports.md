@@ -42,6 +42,7 @@ The profile contains optional `username` and `token` fields.
 - Credentials are passed to `isomorphic-git` through `onAuth`, with the token used as the password.
 - The token is never added to the URL, `.git/config`, logs, or error messages.
 - A public read-only remote may be used without credentials; a private remote and push normally require them.
+- Loopback HTTP on `localhost`, `127.0.0.1`, or `[::1]` is allowed only for local smart-HTTP fixtures. Every non-loopback HTTP URL is rejected and must use HTTPS instead.
 - A browser profile may additionally accept `corsProxy`, because CORS support depends on the hosting provider.
 
 ### SSH
@@ -89,6 +90,7 @@ The profile contains `privateKey`, optional `passphrase`, and `port`, which defa
 - Browser paths do not depend on `process.cwd()`, and no access occurs outside the agreed profile space.
 - The browser bundle does not contain `ssh2`, `node:fs`, or `isomorphic-git/http/node`.
 - The HTTPS mock/fake server receives credentials through `onAuth`, while the token is absent from URLs and logs.
+- Loopback HTTP is accepted by the local fixture, while a non-loopback HTTP URL is rejected before adapter creation.
 - `init → commit → push` does not fail with `MissingParameterError` due to a missing remote URL.
 - SCP-like and `ssh://` URLs produce equally valid SSH connection parameters.
 - SSH without host-key verification is not marked stable.

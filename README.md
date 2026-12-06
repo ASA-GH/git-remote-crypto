@@ -1,219 +1,182 @@
 # git-remote-crypto
 
-`git-remote-crypto` is a zero-knowledge encryption layer built on top of [`isomorphic-git`](https://isomorphic-git.org/). It intercepts Git operations at the filesystem level, transparently encrypting and decrypting objects on the fly — without altering Git's native history, hash mechanics, or branch tracking.
+`git-remote-crypto` is a client-side encryption layer for Git repositories built on [`isomorphic-git`](https://isomorphic-git.org/). It keeps a normal plaintext working tree locally while synchronizing an encrypted object graph with a standard Git remote.
 
-**How it works:** you call `isomorphic-git` operations through `git-remote-crypto`'s manager. We proxy the filesystem layer, intercept writes to `.git/objects/`, and encrypt/decrypt each object before it hits disk. Your Git history stays identical — same hashes, same merges — but the content is always encrypted at rest.
+New protected fields are encrypted before they leave the client:
 
-By using deterministic AES-256-GCM encryption (IV derived from HMAC of content), identical inputs always produce identical ciphertexts. This preserves Git hash stability and prevents tree drift during merges.
+- file contents in blobs;
+- file and directory names in trees;
+- commit messages.
 
----
+The commit graph, refs, tree hierarchy, object types, author/committer metadata, and timestamps remain visible on the remote.
 
-## Features
+## Current runtime status
 
-- 🔒 **Zero-Knowledge**: Encryption and decryption happen exclusively in client memory. Master keys never leave your machine.
-- ⚡ **Hash Stability**: Deterministic encryption means identical content → identical hashes. No tree drift on merges.
-- 🌐 **Universal Runtime**: Node.js (>=22.0.0), Electron, and modern browsers (Vite, Webpack, React, Vue, Obsidian plugins).
-- 🔑 **Built-in SSH Transport**: Pure-JS SSH tunneling for smart-HTTP Git — no native `git` or `ssh` binaries required.
-- ⚙️ **Zero-Config**: `createCryptoGitContext()` — no HTTP client setup, no filesystem wiring. Just import and go.
+| Runtime | Transport | Status |
+|---|---|---|
+| Node.js and Electron with Node integration | HTTPS | Verified through a real local smart-HTTP push/clone/pull workflow |
+| Browser | HTTPS | Runtime adapters exist, but the complete synchronization workflow is not yet verified |
+| Node.js / Electron | SSH | Low-level adapter exists; host-key verification and synchronization E2E are not complete |
 
----
+The public manager currently accepts only Node.js/Electron HTTPS synchronization. Browser and SSH support must not be inferred from the presence of their low-level adapters.
 
 ## Installation
-
-Install the package — all dependencies are bundled:
 
 ```bash
 npm install git-remote-crypto
 ```
 
-### Dependencies
+## Initialize a master key
 
-| Dependency | Role | Runtime |
-|---|---|---|
-| `isomorphic-git` | Git operations engine | Node, Browser |
-| `ssh2` | SSH transport | Node, Electron |
-| `@isomorphic-git/lightning-fs` | Virtual browser filesystem | Browser only |
-| `pako` | gzip compression | All |
+The master key is separate from HTTPS credentials or SSH keys. It encrypts repository data and must be backed up securely.
 
-No additional setup required. `git-remote-crypto` manages all transitive dependencies internally.
-
----
-
-## Limitations
-
-- **Loose objects only**: Currently only encrypts/decrypts Git loose objects (`.git/objects/xx/yy`). Packfiles and Git LFS are not supported.
-- **Tag objects pass through**: `git tag` objects are not encrypted — only `blob`, `tree`, and `commit` types are processed.
-- **No Git LFS**: Large files managed via Git LFS are not intercepted.
-- **Browser storage limits**: `lightning-fs` uses IndexedDB, which has practical limits (~50-80% of disk space). Large repos may need manual storage management.
-- **Browser-only in main process**: `BrowserRepoProfile` with `lightning-fs` does not work in Electron's main process, Web Workers without IndexedDB support, or SSR environments (Next.js server-side rendering). Use `RepoProfile` for those.
-
----
-
-## Security Warnings
-
-- **Lose your key, lose your data**: If you lose your master key, all encrypted content is permanently unrecoverable. There is no key recovery mechanism. Back up your master key securely.
-- **Key rotation is not yet supported**: Changing the master key requires re-encrypting all content manually. This is planned for a future release.
-- **Silent fallback on crypto errors**: If encryption or decryption fails internally, the original object is returned unchanged. This prevents crashes but means encrypted data could be read as plaintext (or vice versa) without explicit errors. This is a known issue being tracked for remediation.
-
----
-
-## Initializing Keys
-
-The library exports `importMasterKey` to ingest raw key bytes and construct a `CryptoKey`:
-
-```typescript
+```ts
 import { importMasterKey } from "git-remote-crypto";
 
-const rawKeyBytes = new Uint8Array(32); // 32 bytes = 256 bits
-crypto.getRandomValues(rawKeyBytes);
+const rawKeyBytes = crypto.getRandomValues(new Uint8Array(32));
 const masterKey = await importMasterKey(rawKeyBytes);
 ```
 
-Store `rawKeyBytes` securely. It is the only way to recover your data.
+Exactly 32 bytes are required. The imported key is non-extractable and is used through HKDF.
 
----
+## Quick start — Node.js / Electron HTTPS
 
-## Quick Start
+```ts
+import { createCryptoGitContext, importMasterKey } from "git-remote-crypto";
 
-```typescript
-import { createCryptoGitContext } from "git-remote-crypto";
-
+const masterKey = await importMasterKey(rawKeyBytes);
 const manager = createCryptoGitContext();
 
 manager.addProfile({
   name: "my-repo",
-  url: "https://github.com/user/repo.git",
   dir: "./my-local-repo",
-  key: masterKey,
+  url: "https://github.com/user/repo.git",
+  ref: "main",
+  masterKey,
+  runtime: "node",
+  transport: {
+    type: "https",
+    username: "my-username",
+    token: process.env.GIT_TOKEN,
+  },
 });
 
 await manager.init("my-repo");
-await manager.add("my-repo", "src/app.ts");
-await manager.commit("my-repo", "encrypt my work");
+await manager.add("my-repo", ["notes/secret.md"]);
+const localCommitOid = await manager.commit(
+  "my-repo",
+  "feat: add encrypted notes",
+  { name: "User", email: "user@example.com" },
+);
 await manager.push("my-repo");
 ```
 
----
+`init` creates a normal local repository and writes the remote URL and branch configuration. No manual `.git/config` setup is required.
 
-## Usage Guide
+## Clone and pull
 
-### Variant A: Node.js or Electron (HTTPS)
+Use the same master key on another device:
 
-```typescript
-import { createCryptoGitContext } from "git-remote-crypto";
-
+```ts
 const manager = createCryptoGitContext();
 
 manager.addProfile({
-  name: "my-repo",
+  name: "second-repo",
+  dir: "./second-local-repo",
   url: "https://github.com/user/repo.git",
-  dir: "./my-local-repo",
-  key: masterKey,
+  ref: "main",
+  masterKey,
+  runtime: "node",
+  transport: {
+    type: "https",
+    username: "my-username",
+    token: process.env.GIT_TOKEN,
+  },
 });
 
-await manager.init("my-repo");
-await manager.add("my-repo", ["src/index.ts", "config.json"]);
-await manager.commit("my-repo", "feat: secure commit");
-await manager.push("my-repo");
+await manager.clone("second-repo");
+await manager.pull("second-repo");
 ```
 
-Auto-resolves `isomorphic-git/http/node` + Node `fs`.
+Clone fetches encrypted objects into a shadow repository, transforms them into a local plaintext graph, and checks out plaintext files. Pull repeats the fetch and integrates the restored plaintext root into the current branch.
 
-### Variant B: Browsers (Vite / Webpack / React / Vue / Obsidian)
+A regular Git client without the library sees a valid repository with encrypted protected fields.
 
-```typescript
-import { createCryptoGitContext } from "git-remote-crypto";
+## Repository profile
 
-const manager = createCryptoGitContext();
+| Field | Required | Description |
+|---|---|---|
+| `name` | Yes | Unique profile name within the manager |
+| `dir` | Yes | Working-tree directory |
+| `url` | Yes | HTTPS repository URL; loopback HTTP is allowed only for local fixtures |
+| `ref` | No | Branch name, defaulting to `main` |
+| `remote` | No | Remote name, defaulting to `origin` |
+| `masterKey` | Yes | One non-extractable encryption key for this repository |
+| `runtime` | Yes | `"node"` or `"browser"`; only `"node"` is supported by the verified sync slice |
+| `transport` | Yes | Explicit HTTPS or SSH configuration; no protocol fallback |
+| `fs` | No | Custom shared `FsClient`; Node uses `node:fs.promises` by default |
 
-manager.addProfile({
-  name: "my-vault",
-  url: "https://github.com/user/repo.git",
-  dir: "/vault",
-  key: masterKey,
-  // fs: customFs, // optional — LightningFS("git-remote-crypto") used by default
-});
+HTTPS `username` and `token` must be supplied together. They are passed through `onAuth` and are never written to the URL, `.git/config`, or logs.
 
-await manager.clone("my-vault");
-await manager.pull("my-vault");
-await manager.add("my-vault", "notes/secret.md");
-await manager.commit("my-vault", "update notes");
-```
+## API
 
-Auto-resolves `isomorphic-git/http/web` + `lightning-fs` (IndexedDB).
+### Manager lifecycle
 
-### Variant C: SSH Transport (Node.js / Electron)
+- `addProfile(profile)` — validates and registers a profile.
+- `getProfile(name)` — returns a registered profile without initializing adapters.
+- `removeProfile(name)` — removes the profile and its cached adapters without deleting repository files.
+- `getProfileFs(name)` — advanced access to the exact shared filesystem held by the profile.
 
-```typescript
-import { createCryptoGitContext } from "git-remote-crypto";
-
-const manager = createCryptoGitContext();
-
-manager.addProfile({
-  name: "my-ssh-repo",
-  url: "git@github.com:user/encrypted-repo.git",
-  dir: "./my-local-repo",
-  key: masterKey,
-  privateKey: `-----BEGIN OPENSSH PRIVATE KEY-----\n...`,
-  passphrase: "optional", // omit if key has no passphrase
-  port: 22, // optional, default 22
-});
-
-await manager.pull("my-ssh-repo");
-await manager.push("my-ssh-repo");
-```
-
-Auto-creates SSH transport via `createSshHttpClient`. No manual HTTP client wiring.
-
----
-
-## API Reference
-
-### `createCryptoGitContext()`
-
-Creates a zero-config manager. All dependencies are resolved internally via dynamic `import()`.
-
-### `CryptoGitManager.addProfile(profile)`
-
-Registers a repository profile. Accepts `RepoProfile`, `BrowserRepoProfile`, or `SshRepoProfile`. Multiple profiles of different types can coexist in a single manager.
-
-### `CryptoGitManager` Operations
+### Git operations
 
 | Method | Description |
 |---|---|
-| `init(name)` | Initialize encrypted repo, sets `core.encrypted = true` |
-| `clone(name, options?)` | Clone remote with on-the-fly encryption |
-| `add(name, filepath)` | Stage file(s) for commit |
-| `pull(name)` | Pull latest, decrypt on read |
-| `push(name, remote?)` | Push, encrypt on write |
-| `commit(name, message, author?)` | Create encrypted commit |
-| `getProfile(name)` | Lookup registered profile |
-| `removeProfile(name)` | Unregister profile |
+| `init(name)` | Initialize a plaintext repository and configure its remote |
+| `clone(name, options?)` | Fetch and decrypt a complete branch, then check it out |
+| `add(name, filepath)` | Stage a file or files relative to the working tree |
+| `commit(name, message, author?)` | Create a normal plaintext commit |
+| `push(name, remote?)` | Transform and push encrypted history |
+| `pull(name)` | Fetch, decrypt, and integrate remote changes |
 
-### Subpath Exports
+Operations on the same profile are serialized. Independent profiles have independent queues.
 
-```typescript
-// Cryptographic primitives and parsers
-import { encryptDeterministic, decryptWithMarker, parseTree, serializeTree, parseCommit, serializeCommit } from "git-remote-crypto/core";
+## Data and OID model
 
-// SSH HTTP client (Node.js only)
-import { createSshHttpClient } from "git-remote-crypto/transport/ssh";
+The local working tree and primary `.git` directory are plaintext. A shadow object database inside `<dir>/.git/remote-crypto` holds the encrypted graph used for network operations.
+
+Local plaintext OIDs and remote encrypted OIDs normally differ. The mapping is deterministic and reversible: cloning or pulling restores the original plaintext OIDs. The library does not claim that plaintext and encrypted objects have the same hash.
+
+## Security and limitations
+
+- **Back up the master key.** Losing it makes encrypted data unrecoverable.
+- Deterministic encryption reveals equality of contents and names under the same key.
+- Legacy plaintext objects are supported through identity mapping; existing plaintext history is not automatically rewritten.
+- Signed commits, annotated tags, gitlinks/submodules, and shallow clones are not supported by the current workflow.
+- Plain Git or protocol fallback is never used after a crypto or transport failure.
+- Key rotation and multiple recipients are not currently supported.
+
+## Verification
+
+Standard checks:
+
+```bash
+npm run build
+npm run test:run
+./node_modules/.bin/tsc -p tsconfig.json --noEmit
 ```
 
----
+The integration suite uses a real local Git smart-HTTP backend and independently inspects the remote with regular Git and `git fsck`.
 
-## Migration from Plain Git
+An opt-in external E2E uses `https://github.com/ASA-GH/pet-docs` and unique `crypto-e2e/<run-id>` branches:
 
-To encrypt an existing plain Git repository:
+```bash
+GIT_REMOTE_CRYPTO_E2E=1 \
+GIT_REMOTE_CRYPTO_TEST_USERNAME=<username> \
+GIT_REMOTE_CRYPTO_TEST_TOKEN=<token> \
+npm run test:run -- __tests__/petDocs.e2e.test.ts
+```
 
-1. **Backup** your repository and master key.
-2. Install `git-remote-crypto` and initialize the manager with your key.
-3. Run `git gc` to ensure all objects are loose (packfiles are not intercepted yet).
-4. Perform any operation (`add`, `commit`, `push`) — existing objects remain as-is, new objects get encrypted.
-5. Verify encrypted objects by checking `.git/objects/` — they should start with the `ENC\x01` marker.
-6. For full encryption of existing content, force a rewrite (e.g., amend commits, `git gc`) — this re-processes all objects through the encryption layer.
-
----
+The external scenario requires owner-provided credentials and never writes them to the repository. Setting `GIT_REMOTE_CRYPTO_E2E_CLEANUP=1` additionally deletes the test branch after the run. Without that flag, test branches are retained.
 
 ## License
 
