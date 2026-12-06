@@ -35,10 +35,22 @@ function validateOptionalString(value: unknown, field: string): void {
 }
 
 /**
+ * Checks whether a URL uses HTTP only on the local machine for Git test fixtures.
+ *
+ * @param url - Parsed repository URL.
+ * @returns True for loopback localhost, IPv4, or IPv6 HTTP URLs.
+ */
+function isLoopbackHttpUrl(url: URL): boolean {
+  return url.protocol === "http:" &&
+    (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
+}
+
+/**
  * Validates an HTTPS repository URL and rejects embedded credentials.
+ * Loopback HTTP is permitted only for local Git smart-HTTP fixtures.
  *
  * @param url - Repository URL supplied in the profile.
- * @throws {Error} If the URL is malformed, is not HTTPS, or contains credentials.
+ * @throws {Error} If the URL is malformed, uses a non-HTTPS remote host, or contains credentials.
  */
 function validateHttpsUrl(url: string): void {
   let parsed: URL;
@@ -48,7 +60,7 @@ function validateHttpsUrl(url: string): void {
     throw new Error("HTTPS transport requires an https:// repository URL");
   }
 
-  if (parsed.protocol !== "https:" || !parsed.hostname) {
+  if (!parsed.hostname || (parsed.protocol !== "https:" && !isLoopbackHttpUrl(parsed))) {
     throw new Error("HTTPS transport requires an https:// repository URL");
   }
   if (parsed.username || parsed.password) {
