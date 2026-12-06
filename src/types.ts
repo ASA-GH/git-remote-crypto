@@ -88,3 +88,38 @@ export interface TreeEntry {
   /** The filename or directory name. */
   name: string;
 }
+
+/** Runtime environment used to select filesystem and network adapters. */
+export type RepositoryRuntime = "node" | "browser";
+
+/** HTTPS transport configuration and credentials. */
+export interface HttpsTransport {
+  /** Selects HTTPS as the only permitted network protocol. */
+  type: "https";
+  /** Optional username used for authenticated HTTPS requests. */
+  username?: string;
+  /** Optional token passed as the password through isomorphic-git's onAuth callback. */
+  token?: string;
+  /** Optional CORS proxy URL for browser HTTP requests. */
+  corsProxy?: string;
+}
+
+/** SSH transport configuration and credentials. */
+export interface SshTransport {
+  /** Selects SSH as the only permitted network protocol. */
+  type: "ssh";
+  /** Raw OpenSSH private key used only for transport authentication. */
+  privateKey: string;
+  /** Optional passphrase for an encrypted private key. */
+  passphrase?: string;
+  /** Optional SSH port, defaulting to 22. */
+  port?: number;
+}
+
+/** Explicit transport selection for a repository profile. */
+export type RepoTransport = HttpsTransport | SshTransport;
+
+/** Network adapter and immutable configuration resolved for a profile context. */
+export type ResolvedTransport =
+  | { type: "https"; client: HttpClient; config: HttpsTransport }
+  | { type: "ssh"; client: HttpClient; config: SshTransport };
