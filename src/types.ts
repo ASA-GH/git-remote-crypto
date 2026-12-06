@@ -24,9 +24,9 @@ export interface GitObject {
 }
 
 /**
- * Configuration profile for an individual Git repository in Node.js or Electron environments.
+ * Configuration profile for the low-level SSH adapter in Node.js or Electron environments.
  */
-export interface RepoProfile {
+export interface SshRepoProfile {
   name: string;
   key: CryptoKey;
   url: string;
@@ -34,20 +34,6 @@ export interface RepoProfile {
   remote?: string;
   ref?: string;
   fs?: any;
-}
-
-/**
- * Configuration profile for browser environments using a virtual file system client.
- */
-export interface BrowserRepoProfile extends Omit<RepoProfile, "dir"> {
-  fs?: FsClient;
-  dir: string;
-}
-
-/**
- * Configuration profile for secure Git operations over SSH in Node.js or Electron environments.
- */
-export interface SshRepoProfile extends RepoProfile {
   /** The raw OpenSSH private key contents as a string. */
   privateKey: string;
   /** Optional passphrase if the private key is encrypted. */
@@ -123,3 +109,28 @@ export type RepoTransport = HttpsTransport | SshTransport;
 export type ResolvedTransport =
   | { type: "https"; client: HttpClient; config: HttpsTransport }
   | { type: "ssh"; client: HttpClient; config: SshTransport };
+
+/** Shared repository profile used by the public crypto Git manager. */
+export interface RepoProfile {
+  /** Unique profile name within a manager. */
+  name: string;
+  /** Working-tree directory interpreted using the selected runtime's path semantics. */
+  dir: string;
+  /** Remote repository URL matching the selected transport. */
+  url: string;
+  /** Optional branch name, defaulting to main. */
+  ref?: string;
+  /** Optional remote name, defaulting to origin. */
+  remote?: string;
+  /** Single non-extractable key used for repository encryption and decryption. */
+  masterKey: CryptoKey;
+  /** Runtime used to select filesystem and transport implementations. */
+  runtime: RepositoryRuntime;
+  /** Explicit protocol and credentials used for all network operations. */
+  transport: RepoTransport;
+  /** Optional client-owned shared filesystem overriding the runtime default. */
+  fs?: FsClient;
+}
+
+/** @deprecated Use RepoProfile with runtime "browser" instead. */
+export type BrowserRepoProfile = RepoProfile;
